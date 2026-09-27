@@ -11,16 +11,9 @@ use sqlx::FromRow;
 use crate::error::AppError;
 use crate::middleware::auth::{sign_jwt, AdminAuth};
 use crate::state::AppState;
-use crate::util::PgTimestamp;
 
 #[derive(Deserialize)]
 pub struct LoginRequest {
-    pub username: Option<String>,
-    pub password: Option<String>,
-}
-
-#[derive(Deserialize)]
-pub struct RegisterRequest {
     pub username: Option<String>,
     pub password: Option<String>,
 }
@@ -30,13 +23,6 @@ struct AdminRow {
     id: i32,
     username: String,
     password: String,
-}
-
-#[derive(FromRow)]
-struct RegisterRow {
-    id: i32,
-    username: String,
-    created_at: PgTimestamp,
 }
 
 pub async fn login(
@@ -86,64 +72,6 @@ pub async fn login(
         "expiresIn": state.config.jwt_expire,
     }))
     .into_response())
-}
-
-pub async fn register(
-    State(state): State<Arc<AppState>>,
-    admin: AdminAuth,
-    Json(body): Json<RegisterRequest>,
-) -> Result<Response, AppError> {
-    let (Some(username), Some(password)) = (body.username, body.password) else {
-        return Ok((
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "success": false, "message": "Please provide username and password" })),
-        )
-            .into_response());
-    };
-    if password.len() < 8 {
-        return Ok((
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "success": false, "message": "Password must be at least 8 characters long" })),
-        )
-            .into_response());
-    }
-
-    let exists = sqlx::query("SELECT id FROM admins WHERE username = $1")
-        .bind(&username)
-        .fetch_optional(&state.db)
-        .await?;
-    if exists.is_some() {
-        return Ok((
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "success": false, "message": "Admin already exists" })),
-        )
-            .into_response());
-    }
-
-    let pass = password.clone();
-    let hashed = tokio::task::spawn_blocking(move || bcrypt::hash(&pass, 12))
-        .await
-        .map_err(|e| AppError::Internal(format!("bcrypt task error: {e}")))?
-        .map_err(|e| AppError::Internal(format!("bcrypt hash error: {e}")))?;
-
-    let row = sqlx::query_as::<_, RegisterRow>(
-        "INSERT INTO admins (username, password) VALUES ($1, $2) RETURNING id, username, created_at",
-    )
-    .bind(&username)
-    .bind(&hashed)
-    .fetch_one(&state.db)
-    .await?;
-
-    tracing::info!("New admin created: {username} by {}", admin.claims.username);
-    Ok((
-        StatusCode::CREATED,
-        Json(json!({
-            "success": true,
-            "message": "Admin created successfully",
-            "admin": { "id": row.id, "username": row.username, "created_at": row.created_at.to_rfc3339() },
-        })),
-    )
-        .into_response())
 }
 
 pub async fn verify(admin: AdminAuth) -> Json<Value> {

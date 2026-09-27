@@ -14,10 +14,6 @@ pub fn router(state: &Arc<AppState>) -> Router<Arc<AppState>> {
             "/login",
             post(controllers::auth::login).layer(from_fn_with_state(state.clone(), rate::auth_limit)),
         )
-        .route(
-            "/register",
-            post(controllers::auth::register).layer(from_fn_with_state(state.clone(), rate::auth_limit)),
-        )
         .route("/verify", get(controllers::auth::verify))
         .route("/logout", post(controllers::auth::logout))
         .route("/sessions", get(controllers::auth::sessions))

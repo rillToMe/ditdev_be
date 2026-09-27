@@ -49,7 +49,27 @@ impl GitHubCache {
     }
 }
 
+/// GET a GitHub API URL as JSON. If an authenticated request is rejected
+/// (401/403 — revoked or expired token, or a token-scoped rate limit) we retry
+/// once anonymously, so a stale `GITHUB_TOKEN` degrades to the public 60 req/hr
+/// limit instead of 502-ing the whole activity section.
 async fn gh_get(http: &reqwest::Client, url: &str, token: Option<&str>) -> Result<Value, AppError> {
+    match gh_get_once(http, url, token).await {
+        Err(AppError::BadGateway(msg))
+            if token.is_some() && (msg.contains("401") || msg.contains("403")) =>
+        {
+            tracing::warn!("GitHub token rejected ({msg}); retrying anonymously");
+            gh_get_once(http, url, None).await
+        }
+        other => other,
+    }
+}
+
+async fn gh_get_once(
+    http: &reqwest::Client,
+    url: &str,
+    token: Option<&str>,
+) -> Result<Value, AppError> {
     let mut req = http.get(url).header("User-Agent", "ditdev_be_rust");
     if let Some(t) = token {
         req = req.bearer_auth(t);
@@ -97,8 +117,26 @@ pub async fn activity(
 }
 
 /// Contribution heatmap image bytes, proxied so the browser caches it and stops
-/// re-fetching from the external service on every tab switch. Falls back to the
-/// activity-graph service if the primary ghchart source fails.
+/// re-fetching from the external service on every tab switch.
+///
+/// Sources are tried in order: the primary `ghchart` render, then live mirrors of
+/// `github-readme-activity-graph`. The canonical `github-readme-activity-graph.vercel.app`
+/// deployment is dead (402 DEPLOYMENT_DISABLED), so we use community mirrors that
+/// still serve the same `/graph` API. `sources()` builds them from the username so
+/// a dead mirror only costs one failed attempt before the next takes over.
+fn sources(username: &str) -> Vec<String> {
+    let graph = |host: &str| {
+        format!(
+            "https://{host}/graph?username={username}&bg_color=0a0e1a&color=4f8cff&line=00d4ff&point=4f8cff&area=true&hide_border=true&theme=react-dark"
+        )
+    };
+    vec![
+        format!("https://ghchart.rshah.org/4f8cff/{username}"),
+        graph("github-readme-activity-graph-ivory.vercel.app"),
+        graph("github-readme-activity-graph-tau.vercel.app"),
+    ]
+}
+
 pub async fn heatmap(
     http: &reqwest::Client,
     config: &AppConfig,
@@ -108,22 +146,20 @@ pub async fn heatmap(
         return Ok(body);
     }
 
-    let primary = format!(
-        "https://ghchart.rshah.org/4f8cff/{}",
-        config.github_username
-    );
-    let body = match fetch_bytes(http, &primary).await {
-        Ok(b) => b,
-        Err(_) => {
-            let fallback = format!(
-                "https://github-readme-activity-graph.vercel.app/graph?username={}&bg_color=0a0e1a&color=4f8cff&line=00d4ff&point=4f8cff&area=true&hide_border=true&theme=react-dark",
-                config.github_username
-            );
-            fetch_bytes(http, &fallback).await?
+    let mut last_err: Option<AppError> = None;
+    for url in sources(&config.github_username) {
+        match fetch_bytes(http, &url).await {
+            Ok(body) => {
+                cache.set_heatmap(body.0.clone(), body.1.clone());
+                return Ok(body);
+            }
+            Err(e) => {
+                tracing::warn!("heatmap source failed ({url}): {e}");
+                last_err = Some(e);
+            }
         }
-    };
-    cache.set_heatmap(body.0.clone(), body.1.clone());
-    Ok(body)
+    }
+    Err(last_err.unwrap_or_else(|| AppError::BadGateway("no heatmap source available".into())))
 }
 
 async fn fetch_bytes(http: &reqwest::Client, url: &str) -> Result<(Vec<u8>, String), AppError> {

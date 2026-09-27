@@ -87,7 +87,7 @@ pub async fn api_limit(State(state): State<Arc<AppState>>, req: Request, next: N
     resp
 }
 
-/// authLimiter — login/register only; counts only successful requests.
+/// authLimiter — login only; counts only successful requests.
 pub async fn auth_limit(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
     let key = client_ip(&req);
     let limiter = &state.limiters.auth;

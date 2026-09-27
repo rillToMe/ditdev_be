@@ -20,8 +20,10 @@ struct ProjectRow {
     id: i32,
     title: String,
     description: String,
+    content: String,
     thumbnail: Option<String>,
     tags: Option<Vec<String>>,
+    screenshots: Option<Vec<String>>,
     created_at: PgTimestamp,
     updated_at: PgTimestamp,
     links: Option<Value>,
@@ -38,9 +40,12 @@ struct ProjectLinkInput {
 pub(crate) struct ProjectRequest {
     title: Option<String>,
     description: Option<String>,
+    content: Option<String>,
     thumbnail: Option<String>,
     #[serde(default)]
     tags: Option<Vec<String>>,
+    #[serde(default)]
+    screenshots: Option<Vec<String>>,
     #[serde(default)]
     links: Option<Vec<ProjectLinkInput>>,
 }
@@ -110,12 +115,14 @@ pub async fn create(
 
     let mut tx = state.db.begin().await?;
     let inserted = sqlx::query_as::<_, ProjectIdRow>(
-        "INSERT INTO projects (title, description, thumbnail, tags) VALUES ($1, $2, $3, $4) RETURNING id",
+        "INSERT INTO projects (title, description, content, thumbnail, tags, screenshots) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
     )
     .bind(body.title)
     .bind(body.description)
+    .bind(body.content.clone().unwrap_or_default())
     .bind(body.thumbnail.as_deref())
     .bind(&body.tags)
+    .bind(&body.screenshots.clone().unwrap_or_default())
     .fetch_one(&mut *tx)
     .await?;
 
@@ -141,12 +148,12 @@ pub async fn update(
     Json(body): Json<ProjectRequest>,
 ) -> Result<Response, AppError> {
     let mut tx = state.db.begin().await?;
-    let old: Option<(Option<String>,)> =
-        sqlx::query_as("SELECT thumbnail FROM projects WHERE id = $1")
+    let old: Option<(Option<String>, Option<Vec<String>>)> =
+        sqlx::query_as("SELECT thumbnail, screenshots FROM projects WHERE id = $1")
             .bind(id)
             .fetch_optional(&mut *tx)
             .await?;
-    let Some((old_thumbnail,)) = old else {
+    let Some((old_thumbnail, old_screenshots)) = old else {
         tx.rollback().await?;
         return Ok((
             StatusCode::NOT_FOUND,
@@ -156,12 +163,14 @@ pub async fn update(
     };
 
     sqlx::query(
-        "UPDATE projects SET title=$1, description=$2, thumbnail=$3, tags=$4, updated_at=CURRENT_TIMESTAMP WHERE id=$5",
+        "UPDATE projects SET title=$1, description=$2, content=$3, thumbnail=$4, tags=$5, screenshots=$6, updated_at=CURRENT_TIMESTAMP WHERE id=$7",
     )
     .bind(body.title)
     .bind(body.description)
+    .bind(body.content.clone().unwrap_or_default())
     .bind(body.thumbnail.as_deref())
     .bind(&body.tags)
+    .bind(&body.screenshots.clone().unwrap_or_default())
     .bind(id)
     .execute(&mut *tx)
     .await?;
@@ -173,10 +182,16 @@ pub async fn update(
     insert_links(&mut tx, id, &body.links).await?;
     tx.commit().await?;
 
-    // Delete old thumbnail from R2 only if it changed (Node parity).
+    // Delete old images from R2 only if they were removed (Node parity).
     if let Some(old) = &old_thumbnail {
         if Some(old.clone()) != body.thumbnail {
             r2::delete_from_r2(&state.r2, &state.config, Some(old)).await;
+        }
+    }
+    let new_screens = body.screenshots.clone().unwrap_or_default();
+    for shot in old_screenshots.unwrap_or_default() {
+        if !new_screens.contains(&shot) {
+            r2::delete_from_r2(&state.r2, &state.config, Some(&shot)).await;
         }
     }
 
@@ -194,12 +209,12 @@ pub async fn delete(
     _admin: AdminAuth,
     Path(id): Path<i32>,
 ) -> Result<Response, AppError> {
-    let row: Option<(Option<String>,)> =
-        sqlx::query_as("SELECT thumbnail FROM projects WHERE id = $1")
+    let row: Option<(Option<String>, Option<Vec<String>>)> =
+        sqlx::query_as("SELECT thumbnail, screenshots FROM projects WHERE id = $1")
             .bind(id)
             .fetch_optional(&state.db)
             .await?;
-    let Some((thumbnail,)) = row else {
+    let Some((thumbnail, screenshots)) = row else {
         return Ok((
             StatusCode::NOT_FOUND,
             Json(json!({ "success": false, "message": "Project not found" })),
@@ -212,6 +227,9 @@ pub async fn delete(
         .execute(&state.db)
         .await?;
     r2::delete_from_r2(&state.r2, &state.config, thumbnail.as_deref()).await;
+    for shot in screenshots.unwrap_or_default() {
+        r2::delete_from_r2(&state.r2, &state.config, Some(&shot)).await;
+    }
     state.rag.on_project_deleted(id);
     Ok(Json(json!({ "success": true, "message": "Project deleted successfully" })).into_response())
 }

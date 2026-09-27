@@ -4,7 +4,7 @@ Backend API untuk portofolio pribadi - ditulis ulang dari Node.js/Express ke **R
 
 ## Fitur
 
-- **Autentikasi** - JWT (login, register, verify, logout, daftar sesi aktif), bcrypt cost 12
+- **Autentikasi** - JWT (login, verify, logout, daftar sesi aktif), bcrypt cost 12
 - **Projects & Certificates** - CRUD lengkap dengan upload file ke Cloudflare R2
 - **Stats** - statistik portofolio dengan auto-calc (months-diff, total projects)
 - **Upload** - image (5 MB) dan PDF (10 MB) ke Cloudflare R2
@@ -78,7 +78,6 @@ Semua respons mengikuti format `{ "success": boolean, "message"?: string, "data"
 | Method | Path | Auth | Keterangan |
 |---|---|---|---|
 | POST | `/api/auth/login` | - | Login, dapatkan token |
-| POST | `/api/auth/register` | JWT | Buat admin baru |
 | GET | `/api/auth/verify` | JWT | Verifikasi token |
 | POST | `/api/auth/logout` | JWT | Logout (token di-blacklist) |
 | GET | `/api/auth/sessions` | JWT | Daftar sesi aktif |

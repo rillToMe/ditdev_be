@@ -81,7 +81,8 @@ impl AppConfig {
             rag_api_secret: std::env::var("RAG_API_SECRET").ok().filter(|s| !s.is_empty()),
             rag_rebuild_secret: std::env::var("RAG_REBUILD_SECRET").ok().filter(|s| !s.is_empty()),
             github_username: env_or("GITHUB_USERNAME", "rillToMe"),
-            github_token: std::env::var("GITHUB_TOKEN").ok(),
+            // Empty = absent, so an unset/blank token doesn't send `Bearer ""`.
+            github_token: std::env::var("GITHUB_TOKEN").ok().filter(|s| !s.is_empty()),
             r2,
         })
     }
