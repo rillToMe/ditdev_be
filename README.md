@@ -6,6 +6,7 @@ Backend API untuk portofolio pribadi - ditulis ulang dari Node.js/Express ke **R
 
 - **Autentikasi** - JWT (login, verify, logout, daftar sesi aktif), bcrypt cost 12
 - **Projects & Certificates** - CRUD lengkap dengan upload file ke Cloudflare R2
+- **Journey & Career Quest** - pendidikan dan pekerjaan dikelola melalui admin, dengan kategori, urutan, status, skills, ikon, dan warna
 - **Stats** - statistik portofolio dengan auto-calc (months-diff, total projects)
 - **Upload** - image (5 MB) dan PDF (10 MB) ke Cloudflare R2
 - **Chat AI** - proxy ke Cerebras LLM dengan RAG context + rate limit per-IP
@@ -87,6 +88,20 @@ CRUD standar: `GET /` (publik), `GET /{id}` (publik), `POST /`, `PUT /{id}`, `DE
 
 ### Stats - `/api/stats`
 `GET /` dan `GET /{key}` publik; `POST /`, `PUT /{key}`, `DELETE /{key}` butuh JWT. Nilai `total_projects` dan statistik berbasis `start_date` dihitung otomatis.
+
+### Journey & Career Quest - `/api/journey`
+
+`GET /` publik; filter opsional `?category=education` atau `?category=work`. Hasil diurutkan berdasarkan `sort_order` terkecil, lalu ID terbaru. `POST /`, `PUT /{id}`, dan `DELETE /{id}` memerlukan JWT admin. Kategori entri tidak berubah saat edit.
+
+Field wajib: `category`, `title`, `institution`, `period`, `status` (`ongoing` / `completed`), `color` (`#RRGGBB`), dan `icon` (`flag`, `crown`, `star`, atau `scroll`). Field opsional: `location`, `description`, `employment_type`, `tags`, dan `sort_order` (default `0`). Maksimal 20 skills, masing-masing 64 karakter.
+
+Migrasi `004_timeline_entries.sql` menambahkan dua pendidikan lama dan satu entri PKL SEO / Digital Marketing di PT Punca Media Digitala. Periode PKL: 30 November 2026 sampai target selesai 16 April 2027, dengan status berlangsung. Seed hanya berjalan saat migrasi pertama diterapkan, sehingga data yang dihapus melalui admin tidak muncul lagi saat restart.
+
+Tambah, edit, dan hapus entri mengirim hook indeks RAG di background dengan ID `timeline_<id>`. Rebuild penuh juga membaca pendidikan dan pekerjaan langsung dari `timeline_entries`. Setelah deploy backend dan RAG versi ini, jalankan **Admin → RAG Index → Rebuild index** sekali untuk mengganti data pendidikan JSON lama. Jika hook gagal, perubahan tetap tersimpan di database; gunakan rebuild untuk menyinkronkan ulang.
+
+Backend dan RAG harus memakai database yang sama serta nilai `RAG_API_SECRET` dan `RAG_REBUILD_SECRET` yang cocok. Kredensial rebuild dikirim terpisah: header `X-RAG-Secret` untuk akses API dan body `secret` untuk izin rebuild penuh.
+
+Deploy backend beserta migrasinya sebelum frontend. Migrasi disertakan dalam binary; build ulang backend untuk menyertakan migrasi baru.
 
 ### Upload - `/api/upload`
 | Method | Path | Keterangan |

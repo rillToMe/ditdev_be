@@ -46,9 +46,14 @@ pub async fn rebuild(
         ));
     };
 
-    let body = rag::rebuild(&state.http, &state.config.rag_service_url, secret)
-        .await
-        .map_err(AppError::BadGateway)?;
+    let body = rag::rebuild(
+        &state.http,
+        &state.config.rag_service_url,
+        secret,
+        state.config.rag_api_secret.as_deref(),
+    )
+    .await
+    .map_err(AppError::BadGateway)?;
 
     let chunks = body.get("chunks").and_then(Value::as_i64).unwrap_or(0);
     tracing::info!("[RAG] admin-triggered rebuild complete: {chunks} chunks");

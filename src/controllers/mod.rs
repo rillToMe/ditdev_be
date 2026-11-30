@@ -4,6 +4,7 @@ pub mod chat;
 pub mod contact;
 pub mod github;
 pub mod health;
+pub mod journey;
 pub mod project;
 pub mod rag;
 pub mod stats;

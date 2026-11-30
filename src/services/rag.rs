@@ -5,9 +5,8 @@ use serde_json::{json, Value};
 use crate::config::AppConfig;
 
 /// Fire-and-forget hooks to the external RAG indexing service. All calls spawn a
-/// background task; failures are logged, never propagated. The RAG service
-/// reconciles its index against Postgres on startup, so a hook lost while it was
-/// down is repaired on its next boot.
+/// background task; failures are logged, never propagated. Startup reconciliation
+/// repairs count drift; missed updates with unchanged counts require a rebuild.
 pub struct RagService {
     rag_url: String,
     secret: Option<String>,
@@ -72,6 +71,21 @@ impl RagService {
         self.refresh_derived();
     }
 
+    pub fn on_timeline_created(&self, entry: &Value) {
+        self.fire("/index/add", timeline_doc(entry));
+    }
+
+    pub fn on_timeline_updated(&self, entry: &Value) {
+        self.fire("/index/update", timeline_doc(entry));
+    }
+
+    pub fn on_timeline_deleted(&self, entry_id: i32) {
+        self.fire(
+            "/index/delete",
+            json!({ "chunk_id": format!("timeline_{entry_id}") }),
+        );
+    }
+
     /// Ask the RAG service to recompute its whole-DB summary chunks (totals and
     /// the project list). It reads Postgres directly and owns the chunk text -
     /// this used to be assembled here from our own /api/stats, which quietly
@@ -132,11 +146,16 @@ pub async fn rebuild(
     client: &reqwest::Client,
     rag_url: &str,
     rebuild_secret: &str,
+    api_secret: Option<&str>,
 ) -> Result<Value, String> {
-    let resp = client
+    let mut request = client
         .post(format!("{rag_url}/rebuild"))
         .json(&json!({ "secret": rebuild_secret }))
-        .timeout(Duration::from_secs(180))
+        .timeout(Duration::from_secs(180));
+    if let Some(secret) = api_secret {
+        request = request.header("X-RAG-Secret", secret);
+    }
+    let resp = request
         .send()
         .await
         .map_err(|e| format!("RAG service unreachable: {e}"))?;
@@ -186,6 +205,59 @@ fn certificate_doc(cert: &Value) -> Value {
     })
 }
 
+fn timeline_doc(entry: &Value) -> Value {
+    json!({
+        "chunk_id": format!("timeline_{}", entry["id"]),
+        "text": format_timeline(entry),
+        "metadata": {
+            "type": entry["category"].as_str().unwrap_or(""),
+            "name": entry["institution"].as_str().unwrap_or(""),
+            "title": entry["title"].as_str().unwrap_or(""),
+            "institution": entry["institution"].as_str().unwrap_or(""),
+            "status": entry["status"].as_str().unwrap_or(""),
+            "db_id": entry["id"].to_string(),
+        },
+    })
+}
+
+fn format_timeline(entry: &Value) -> String {
+    let label = if entry["category"] == "work" {
+        "Work experience"
+    } else {
+        "Education"
+    };
+    let mut text = format!(
+        "{label}: {} at {}. Period: {}. Status: {}.",
+        entry["title"].as_str().unwrap_or(""),
+        entry["institution"].as_str().unwrap_or(""),
+        entry["period"].as_str().unwrap_or(""),
+        entry["status"].as_str().unwrap_or(""),
+    );
+    let tags = entry["tags"]
+        .as_array()
+        .map(|tags| {
+            tags.iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default();
+    for (field, value) in [
+        ("Location", entry["location"].as_str().unwrap_or("")),
+        (
+            "Employment type",
+            entry["employment_type"].as_str().unwrap_or(""),
+        ),
+        ("Description", entry["description"].as_str().unwrap_or("")),
+        ("Skills", tags.as_str()),
+    ] {
+        if !value.is_empty() {
+            text.push_str(&format!(" {field}: {}.", value.trim_end_matches('.')));
+        }
+    }
+    text
+}
+
 /// Must stay byte-identical in shape to `_project_chunk` in the RAG service's
 /// data_loader.py: that path rebuilds the same chunk on startup, so a mismatch
 /// means a project's text silently changes depending on which side wrote it last.
@@ -233,4 +305,141 @@ fn format_certificate(c: &Value) -> String {
         date,
         if cred.is_empty() { String::new() } else { format!(" Credential: {cred}") }
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::Json;
+    use axum::http::{HeaderMap, Uri};
+    use tokio::sync::mpsc;
+
+    fn work_entry() -> Value {
+        json!({
+            "id": 3, "category": "work", "title": "SEO / Digital Marketing",
+            "institution": "PT Punca Media Digitala", "period": "30 Nov 2026 — 16 Apr 2027 (planned)",
+            "location": "", "description": "School internship (PKL) program.",
+            "employment_type": "Internship / PKL", "tags": [], "status": "ongoing"
+        })
+    }
+
+    async fn mock_rag() -> (
+        String,
+        mpsc::UnboundedReceiver<(String, HeaderMap, Value)>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let app = axum::Router::new().fallback(axum::routing::post(
+            move |uri: Uri, headers: HeaderMap, Json(body): Json<Value>| {
+                let sender = sender.clone();
+                async move {
+                    sender
+                        .send((uri.path().to_string(), headers, body))
+                        .unwrap();
+                    Json(json!({ "status": "rebuilt", "chunks": 3 }))
+                }
+            },
+        ));
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (url, receiver, task)
+    }
+
+    #[test]
+    fn work_document_matches_rebuild_contract() {
+        let doc = timeline_doc(&work_entry());
+        assert_eq!(doc["chunk_id"], "timeline_3");
+        assert_eq!(
+            doc["metadata"],
+            json!({
+                "type": "work", "name": "PT Punca Media Digitala", "title": "SEO / Digital Marketing",
+                "institution": "PT Punca Media Digitala", "status": "ongoing", "db_id": "3"
+            })
+        );
+        assert_eq!(
+            doc["text"],
+            concat!(
+                "Work experience: SEO / Digital Marketing at PT Punca Media Digitala. ",
+                "Period: 30 Nov 2026 — 16 Apr 2027 (planned). Status: ongoing. ",
+                "Employment type: Internship / PKL. Description: School internship (PKL) program."
+            )
+        );
+    }
+
+    #[test]
+    fn education_document_keeps_current_fields_and_stable_id() {
+        let doc = timeline_doc(&json!({
+            "id": 1, "category": "education", "title": "Vocational School",
+            "institution": "SMK NEGERI 4 PAYAKUMBUH", "period": "2024 — PRESENT",
+            "location": "Payakumbuh, Sumatera Barat", "description": "Software engineering and web technologies.",
+            "employment_type": "", "tags": ["Web Dev"], "status": "ongoing"
+        }));
+        assert_eq!(doc["chunk_id"], "timeline_1");
+        assert_eq!(doc["metadata"]["type"], "education");
+        assert_eq!(
+            doc["text"],
+            concat!(
+                "Education: Vocational School at SMK NEGERI 4 PAYAKUMBUH. ",
+                "Period: 2024 — PRESENT. Status: ongoing. Location: Payakumbuh, Sumatera Barat. ",
+                "Description: Software engineering and web technologies. Skills: Web Dev."
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn timeline_hooks_send_authenticated_incremental_changes() {
+        let (url, mut requests, server) = mock_rag().await;
+        let service = RagService {
+            rag_url: url,
+            secret: Some("test-api".into()),
+            client: reqwest::Client::new(),
+        };
+        let entry = work_entry();
+        for endpoint in ["/index/add", "/index/update", "/index/delete"] {
+            match endpoint {
+                "/index/add" => service.on_timeline_created(&entry),
+                "/index/update" => service.on_timeline_updated(&entry),
+                _ => service.on_timeline_deleted(3),
+            }
+            let (path, headers, body) =
+                tokio::time::timeout(Duration::from_secs(5), requests.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(path, endpoint);
+            assert_eq!(headers["x-rag-secret"], "test-api");
+            assert_eq!(body["chunk_id"], "timeline_3");
+            if endpoint != "/index/delete" {
+                assert_eq!(body, timeline_doc(&entry));
+            }
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn rebuild_sends_optional_api_secret_and_separate_body_secret() {
+        let (url, mut requests, server) = mock_rag().await;
+        let client = reqwest::Client::new();
+        for secret in [Some("test-api"), None] {
+            let result = rebuild(&client, &url, "test-rebuild", secret)
+                .await
+                .unwrap();
+            assert_eq!(result["chunks"], 3);
+            let (path, headers, body) =
+                tokio::time::timeout(Duration::from_secs(5), requests.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(path, "/rebuild");
+            assert_eq!(
+                headers
+                    .get("x-rag-secret")
+                    .map(|value| value.to_str().unwrap()),
+                secret
+            );
+            assert_eq!(body, json!({ "secret": "test-rebuild" }));
+        }
+        server.abort();
+    }
 }

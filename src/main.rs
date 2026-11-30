@@ -51,6 +51,7 @@ async fn main() -> anyhow::Result<()> {
         .nest("/auth", routes::auth::router(&state))
         .nest("/projects", routes::project::router())
         .nest("/certificates", routes::certificate::router())
+        .nest("/journey", routes::journey::router())
         .nest("/stats", routes::stats::router())
         .nest("/upload", routes::upload::router(&state))
         .nest("/chat", routes::chat::router())

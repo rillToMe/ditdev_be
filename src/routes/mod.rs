@@ -4,6 +4,7 @@ pub mod chat;
 pub mod contact;
 pub mod github;
 pub mod health;
+pub mod journey;
 pub mod project;
 pub mod rag;
 pub mod stats;
@@ -25,6 +26,7 @@ pub async fn root_info() -> Json<Value> {
             "auth": "/api/auth",
             "projects": "/api/projects",
             "certificates": "/api/certificates",
+            "journey": "/api/journey",
             "stats": "/api/stats",
         }
     }))
